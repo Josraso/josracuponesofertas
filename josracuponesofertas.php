@@ -10,7 +10,10 @@
  *  - Cupones de importe (y todos en PS 1.6): se retiran del carrito si hay
  *    algún producto rebajado.
  *  - Cupones solo de envío gratis o regalo: no se tocan.
- *  - Lista blanca: cupones que el administrador permite acumular.
+ *  - Opción: los cupones de porcentaje también se retiran enteros.
+ *  - Categorías y fabricantes que no admiten cupones aunque no estén en oferta.
+ *  - Aviso opcional en la ficha de producto y en el carrito.
+ *  - Lista blanca: cupones que el administrador permite acumular (también caducados o agotados).
  *
  * Compatible PrestaShop 1.6 / 1.7 / 8 / 9. Sin overrides.
  */
@@ -19,14 +22,24 @@ if (!defined('_PS_VERSION_')) {
     exit;
 }
 
+require_once dirname(__FILE__) . '/classes/JosracuponesofertasUpdater.php';
+
 class Josracuponesofertas extends Module
 {
     const CFG_ACTIVE = 'JOSRACO_ACTIVE';
     const CFG_ALLOWED = 'JOSRACO_ALLOWED';
     const CFG_MSG = 'JOSRACO_MSG';
+    const CFG_PCT_BLOCK = 'JOSRACO_PCT_BLOCK';
+    const CFG_EXCL_CATS = 'JOSRACO_EXCL_CATS';
+    const CFG_EXCL_MANUF = 'JOSRACO_EXCL_MANUF';
+    const CFG_NOTICE_ON = 'JOSRACO_NOTICE_ON';
+    const CFG_NOTICE_PRODUCT = 'JOSRACO_NOTICE_PRODUCT';
+    const CFG_NOTICE_CART = 'JOSRACO_NOTICE_CART';
+    const COOKIE_SHOW = 'josraco_show';
 
     const LIST_ID = 'josraco_rules';
     const COOKIE_KEY = 'josraco_msg';
+    const COOKIE_SEEN = 'josraco_seen';
     const TABLE = 'josracuponesofertas';
 
     const MODE_IGNORE = 0;
@@ -38,13 +51,15 @@ class Josracuponesofertas extends Module
     protected static $flagSupported = null;
     protected static $allowedIds = null;
     protected static $analysisCache = array();
+    protected static $basePriceCache = array();
+    protected static $excludedCache = array();
 
     public function __construct()
     {
         $this->name = 'josracuponesofertas';
         $this->tab = 'pricing_promotion';
-        $this->version = '1.0.0';
-        $this->author = 'Josra';
+        $this->version = '1.1.0';
+        $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
         $this->ps_versions_compliancy = array('min' => '1.6.0.0', 'max' => _PS_VERSION_);
@@ -66,26 +81,11 @@ class Josracuponesofertas extends Module
             Shop::setContext(Shop::CONTEXT_ALL);
         }
 
-        $sql = 'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . self::TABLE . '` (
-            `id_cart_rule` INT(10) UNSIGNED NOT NULL,
-            `original_flag` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,
-            PRIMARY KEY (`id_cart_rule`)
-        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8';
-
-        if (!parent::install() || !Db::getInstance()->execute($sql)) {
+        if (!parent::install() || !$this->createTable()) {
             return false;
         }
 
-        $hooks = array(
-            'actionCartSave',
-            'actionFrontControllerInitAfter',
-            'actionFrontControllerSetMedia',
-            'actionValidateCartRule',
-            'actionObjectCartRuleAddAfter',
-            'actionObjectCartRuleUpdateAfter',
-            'actionObjectCartRuleDeleteAfter',
-        );
-        foreach ($hooks as $hook) {
+        foreach ($this->getModuleHooks() as $hook) {
             if (!$this->registerHook($hook)) {
                 return false;
             }
@@ -99,6 +99,11 @@ class Josracuponesofertas extends Module
         Configuration::updateValue(self::CFG_ACTIVE, 1);
         Configuration::updateValue(self::CFG_ALLOWED, '');
         Configuration::updateValue(self::CFG_MSG, $messages);
+        Configuration::updateValue(self::CFG_PCT_BLOCK, 0);
+        Configuration::updateValue(self::CFG_EXCL_CATS, '');
+        Configuration::updateValue(self::CFG_EXCL_MANUF, '');
+        Configuration::updateValue(self::CFG_NOTICE_ON, 0);
+        $this->saveDefaultNotices();
 
         self::$allowedIds = null;
         $this->syncAllFlags();
@@ -108,12 +113,23 @@ class Josracuponesofertas extends Module
 
     public function uninstall()
     {
+        $this->getUpdater()->notifyUninstall();
         $this->restoreAllFlags();
 
         Db::getInstance()->execute('DROP TABLE IF EXISTS `' . _DB_PREFIX_ . self::TABLE . '`');
         Configuration::deleteByName(self::CFG_ACTIVE);
         Configuration::deleteByName(self::CFG_ALLOWED);
         Configuration::deleteByName(self::CFG_MSG);
+        Configuration::deleteByName(self::CFG_PCT_BLOCK);
+        Configuration::deleteByName(self::CFG_EXCL_CATS);
+        Configuration::deleteByName(self::CFG_EXCL_MANUF);
+        Configuration::deleteByName(self::CFG_NOTICE_ON);
+        Configuration::deleteByName(self::CFG_NOTICE_PRODUCT);
+        Configuration::deleteByName(self::CFG_NOTICE_CART);
+        Configuration::deleteByName('JOSRACUPONESOFERTAS_UPD_TS');
+        Configuration::deleteByName('JOSRACUPONESOFERTAS_UPD_INFO');
+        Configuration::deleteByName('JOSRACUPONESOFERTAS_UPD_SU');
+        Configuration::deleteByName('JOSRACUPONESOFERTAS_UPD_LT');
 
         return parent::uninstall();
     }
@@ -135,9 +151,137 @@ class Josracuponesofertas extends Module
         return parent::disable($force_all);
     }
 
+    /**
+     * Hooks del módulo (incluidos los del actualizador).
+     */
+    public function getModuleHooks()
+    {
+        return array_merge(array(
+            'actionCartSave',
+            'actionFrontControllerInitAfter',
+            'actionFrontControllerSetMedia',
+            'actionValidateCartRule',
+            'actionObjectCartRuleAddAfter',
+            'actionObjectCartRuleUpdateAfter',
+            'actionObjectCartRuleDeleteAfter',
+            'displayShoppingCartFooter',
+            version_compare(_PS_VERSION_, '1.7.0.0', '>=') ? 'displayProductAdditionalInfo' : 'displayRightColumnProduct',
+        ), $this->getUpdater()->getHooks());
+    }
+
+    protected function createTable()
+    {
+        return Db::getInstance()->execute('CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . self::TABLE . '` (
+            `id_cart_rule` INT(10) UNSIGNED NOT NULL,
+            `original_flag` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (`id_cart_rule`)
+        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8');
+    }
+
+    /**
+     * Autorreparación (actualización por FTP sin reinstalar): tabla, hooks y ajustes que falten.
+     */
+    public function repairInstall()
+    {
+        $ok = $this->createTable();
+        foreach ($this->getModuleHooks() as $hook) {
+            if (!$this->isRegisteredInHook($hook)) {
+                $ok = $this->registerHook($hook) && $ok;
+            }
+        }
+
+        $messages = array();
+        $missing = false;
+        foreach (Language::getLanguages(false) as $lang) {
+            $current = (string) Configuration::get(self::CFG_MSG, (int) $lang['id_lang']);
+            if ($current === '') {
+                $missing = true;
+                $current = $this->getDefaultMessage($lang['iso_code']);
+            }
+            $messages[(int) $lang['id_lang']] = $current;
+        }
+        if ($missing) {
+            Configuration::updateValue(self::CFG_MSG, $messages);
+        }
+        $this->saveDefaultNotices(true);
+
+        return $ok;
+    }
+
+    public function getUpdater()
+    {
+        return new JosracuponesofertasUpdater($this);
+    }
+
+    /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
+    public function hookActionAdminControllerSetMedia($params)
+    {
+        $this->getUpdater()->maybePing();
+    }
+
+    /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
+    public function hookActionListModules($params)
+    {
+        return $this->getUpdater()->getNativeModuleList();
+    }
+
+    /**
+     * URL completa de la configuración del módulo: en PS 8/9 la configuración se abre por
+     * ruta Symfony y una URL relativa o AdminController::$currentIndex da 404.
+     */
+    protected function getConfigUrl($withToken = true)
+    {
+        $adminDir = defined('_PS_ADMIN_DIR_') ? basename(_PS_ADMIN_DIR_) : '';
+
+        return Tools::getShopDomainSsl(true) . __PS_BASE_URI__ . ($adminDir !== '' ? $adminDir . '/' : '')
+            . 'index.php?controller=AdminModules&configure=' . $this->name
+            . ($withToken ? '&token=' . Tools::getAdminTokenLite('AdminModules') : '');
+    }
+
+    protected function isSpanishIso($iso)
+    {
+        return in_array(Tools::strtolower($iso), array('es', 'ca', 'gl', 'eu', 'mx', 'ag', 'cb', 've'));
+    }
+
+    protected function getDefaultNotice($type, $iso)
+    {
+        if ($type === 'product') {
+            return $this->isSpanishIso($iso)
+                ? 'Producto en oferta: no admite cupones de descuento.'
+                : 'Product on sale: discount vouchers cannot be applied.';
+        }
+
+        return $this->isSpanishIso($iso)
+            ? 'Los cupones de descuento no se aplican a los productos en oferta: %s.'
+            : 'Discount vouchers do not apply to products on sale: %s.';
+    }
+
+    /**
+     * Textos de los avisos por idioma; con $onlyMissing solo rellena los idiomas vacíos.
+     */
+    protected function saveDefaultNotices($onlyMissing = false)
+    {
+        foreach (array('product' => self::CFG_NOTICE_PRODUCT, 'cart' => self::CFG_NOTICE_CART) as $type => $key) {
+            $values = array();
+            $changed = false;
+            foreach (Language::getLanguages(false) as $lang) {
+                $idLang = (int) $lang['id_lang'];
+                $current = $onlyMissing ? (string) Configuration::get($key, $idLang) : '';
+                if ($current === '') {
+                    $current = $this->getDefaultNotice($type, $lang['iso_code']);
+                    $changed = true;
+                }
+                $values[$idLang] = $current;
+            }
+            if ($changed) {
+                Configuration::updateValue($key, $values);
+            }
+        }
+    }
+
     protected function getDefaultMessage($iso)
     {
-        if (in_array(Tools::strtolower($iso), array('es', 'ca', 'gl', 'eu', 'mx', 'ag', 'cb', 've'))) {
+        if ($this->isSpanishIso($iso)) {
             return 'El cupón «%s» no es acumulable con productos en oferta.';
         }
 
@@ -150,12 +294,12 @@ class Josracuponesofertas extends Module
 
     public function getContent()
     {
-        $output = '';
-        $token = Tools::getAdminTokenLite('AdminModules');
-        $baseUrl = AdminController::$currentIndex . '&configure=' . $this->name . '&token=' . $token;
+        $this->repairInstall();
+        $updater = $this->getUpdater();
+        $output = $updater->processRequest();
+        $baseUrl = $this->getConfigUrl();
 
         if (Tools::isSubmit('submitJosracoConfig')) {
-            $wasActive = (bool) Configuration::get(self::CFG_ACTIVE);
             $isActive = (bool) Tools::getValue(self::CFG_ACTIVE);
 
             $messages = array();
@@ -164,12 +308,33 @@ class Josracuponesofertas extends Module
                 $messages[(int) $lang['id_lang']] = $value !== '' ? strip_tags($value) : $this->getDefaultMessage($lang['iso_code']);
             }
 
+            $notices = array(self::CFG_NOTICE_PRODUCT => array(), self::CFG_NOTICE_CART => array());
+            foreach (Language::getLanguages(false) as $lang) {
+                $idLang = (int) $lang['id_lang'];
+                foreach (array(self::CFG_NOTICE_PRODUCT => 'product', self::CFG_NOTICE_CART => 'cart') as $key => $type) {
+                    $value = trim(strip_tags((string) Tools::getValue($key . '_' . $idLang)));
+                    $notices[$key][$idLang] = $value !== '' ? $value : $this->getDefaultNotice($type, $lang['iso_code']);
+                }
+            }
+
+            // Una lista sin nada marcado no llega en el POST: se guarda vacía
+            $cats = Tools::getValue(self::CFG_EXCL_CATS);
+            $manuf = Tools::getValue(self::CFG_EXCL_MANUF);
+
             Configuration::updateValue(self::CFG_ACTIVE, $isActive ? 1 : 0);
             Configuration::updateValue(self::CFG_MSG, $messages);
+            Configuration::updateValue(self::CFG_PCT_BLOCK, Tools::getValue(self::CFG_PCT_BLOCK) ? 1 : 0);
+            Configuration::updateValue(self::CFG_EXCL_CATS, $this->idsToString(is_array($cats) ? $cats : array()));
+            Configuration::updateValue(self::CFG_EXCL_MANUF, $this->idsToString(is_array($manuf) ? $manuf : array()));
+            Configuration::updateValue(self::CFG_NOTICE_ON, Tools::getValue(self::CFG_NOTICE_ON) ? 1 : 0);
+            Configuration::updateValue(self::CFG_NOTICE_PRODUCT, $notices[self::CFG_NOTICE_PRODUCT]);
+            Configuration::updateValue(self::CFG_NOTICE_CART, $notices[self::CFG_NOTICE_CART]);
+            self::$excludedCache = array();
 
-            if ($wasActive && !$isActive) {
+            if (!$isActive || Configuration::get(self::CFG_PCT_BLOCK)) {
+                // Desactivado, o los cupones de % se retiran enteros: la opción nativa vuelve a como estaba
                 $this->restoreAllFlags();
-            } elseif ($isActive) {
+            } else {
                 $this->syncAllFlags();
             }
 
@@ -182,23 +347,105 @@ class Josracuponesofertas extends Module
             Tools::redirectAdmin($baseUrl . '&conf=5' . ($page > 1 ? '&submitFilter' . self::LIST_ID . '=' . $page : '') . '#' . self::LIST_ID);
         }
 
+        $show = Tools::getValue('josraco_show');
+        if ($show === 'all' || $show === 'valid') {
+            $this->context->cookie->{self::COOKIE_SHOW} = $show;
+        }
+
         $this->processListFilters();
 
-        $output .= $this->renderForm();
-        $output .= $this->renderList();
+        $forms = $this->renderForm() . $this->renderList();
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
 
-        return $output;
+        return !empty($info['update_available'])
+            ? $output . $panel . $forms
+            : $output . $forms . $panel;
     }
 
     protected function renderForm()
     {
-        $description = $this->l('Los cupones con descuento no se aplican sobre productos rebajados (reglas de catálogo y precios específicos).') . ' ';
+        $description = $this->l('Los cupones con descuento no se aplican sobre productos rebajados (reglas de catálogo, precios específicos con rebaja y precios especiales fijos), vengan de donde vengan: creados a mano, automáticos o generados por otros módulos como los de carritos abandonados.') . ' ';
         if ($this->isFlagSupported()) {
-            $description .= $this->l('Cupones de porcentaje: se activa en ellos la opción nativa "Excluir productos rebajados" y solo descuentan lo que no está en oferta (si hay un producto con precio fijo rebajado, se retiran enteros). Cupones de importe: se retiran del carrito si hay algún producto rebajado.');
+            $description .= $this->l('Cupones de porcentaje: se activa en ellos la opción nativa "Excluir productos rebajados" y solo descuentan lo que no está en oferta (si hay un producto con precio especial fijo o de una categoría o fabricante excluidos, que esa opción no detecta, se retiran enteros). Cupones de importe: se retiran del carrito si hay algún producto rebajado.');
         } else {
             $description .= $this->l('En esta versión de PrestaShop no existe la opción "Excluir productos rebajados": cualquier cupón con descuento se retira del carrito si hay algún producto rebajado.');
         }
         $description .= ' ' . $this->l('Los cupones solo de envío gratis o regalo no se tocan. Al desactivar o desinstalar, los cupones vuelven a su configuración original.');
+
+        $switch = function ($name, $label, $desc) {
+            return array(
+                'type' => 'switch',
+                'label' => $label,
+                'name' => $name,
+                'is_bool' => true,
+                'desc' => $desc,
+                'values' => array(
+                    array('id' => Tools::strtolower($name) . '_on', 'value' => 1, 'label' => $this->l('Sí')),
+                    array('id' => Tools::strtolower($name) . '_off', 'value' => 0, 'label' => $this->l('No')),
+                ),
+            );
+        };
+
+        $inputs = array();
+        $inputs[] = $switch(self::CFG_ACTIVE, $this->l('Activar'), '');
+        if ($this->isFlagSupported()) {
+            $inputs[] = $switch(
+                self::CFG_PCT_BLOCK,
+                $this->l('Retirar también los cupones de porcentaje'),
+                $this->l('Apagado: un cupón de porcentaje se queda en el carrito y descuenta solo los productos que no están en oferta. Encendido: se retira entero en cuanto haya algún producto en oferta, igual que los de importe ("o cupón u oferta, nunca las dos").')
+            );
+        }
+        $inputs[] = array(
+            'type' => 'text',
+            'label' => $this->l('Mensaje al cliente'),
+            'name' => self::CFG_MSG,
+            'lang' => true,
+            'desc' => $this->l('Se muestra cuando se rechaza o se retira un cupón. %s se sustituye por el nombre del cupón.'),
+        );
+        $inputs[] = array(
+            'type' => 'categories',
+            'label' => $this->l('Categorías que no admiten cupones'),
+            'name' => self::CFG_EXCL_CATS,
+            'desc' => $this->l('Los productos de estas categorías cuentan como productos en oferta aunque no tengan rebaja. Basta con que el producto esté en una de ellas, aunque no sea su categoría principal.'),
+            'tree' => array(
+                'id' => 'josraco_categories_tree',
+                'selected_categories' => $this->getExcludedCategories(),
+                'use_checkbox' => true,
+                'use_search' => false,
+            ),
+        );
+        $inputs[] = array(
+            'type' => 'select',
+            'label' => $this->l('Fabricantes que no admiten cupones'),
+            'name' => self::CFG_EXCL_MANUF . '[]',
+            'multiple' => true,
+            'size' => 8,
+            'desc' => $this->l('Los productos de estos fabricantes cuentan como productos en oferta aunque no tengan rebaja. Pulsa Ctrl (o Cmd en Mac) para marcar varios.'),
+            'options' => array(
+                'query' => $this->getManufacturerOptions(),
+                'id' => 'id_manufacturer',
+                'name' => 'name',
+            ),
+        );
+        $inputs[] = $switch(
+            self::CFG_NOTICE_ON,
+            $this->l('Avisar en la ficha y en el carrito'),
+            $this->l('Muestra un aviso en la ficha de los productos en oferta y, en el carrito, la lista de productos a los que no se aplican los cupones.')
+        );
+        $inputs[] = array(
+            'type' => 'text',
+            'label' => $this->l('Aviso en la ficha de producto'),
+            'name' => self::CFG_NOTICE_PRODUCT,
+            'lang' => true,
+        );
+        $inputs[] = array(
+            'type' => 'text',
+            'label' => $this->l('Aviso en el carrito'),
+            'name' => self::CFG_NOTICE_CART,
+            'lang' => true,
+            'desc' => $this->l('%s se sustituye por los nombres de los productos en oferta del carrito.'),
+        );
 
         $fieldsForm = array(
             'form' => array(
@@ -207,25 +454,7 @@ class Josracuponesofertas extends Module
                     'icon' => 'icon-cogs',
                 ),
                 'description' => $description,
-                'input' => array(
-                    array(
-                        'type' => 'switch',
-                        'label' => $this->l('Activar'),
-                        'name' => self::CFG_ACTIVE,
-                        'is_bool' => true,
-                        'values' => array(
-                            array('id' => 'josraco_active_on', 'value' => 1, 'label' => $this->l('Sí')),
-                            array('id' => 'josraco_active_off', 'value' => 0, 'label' => $this->l('No')),
-                        ),
-                    ),
-                    array(
-                        'type' => 'text',
-                        'label' => $this->l('Mensaje al cliente'),
-                        'name' => self::CFG_MSG,
-                        'lang' => true,
-                        'desc' => $this->l('Se muestra cuando se rechaza o se retira un cupón. %s se sustituye por el nombre del cupón.'),
-                    ),
-                ),
+                'input' => $inputs,
                 'submit' => array(
                     'title' => $this->l('Guardar'),
                 ),
@@ -237,20 +466,92 @@ class Josracuponesofertas extends Module
         $helper->name_controller = $this->name;
         $helper->identifier = $this->identifier;
         $helper->token = Tools::getAdminTokenLite('AdminModules');
-        $helper->currentIndex = AdminController::$currentIndex . '&configure=' . $this->name;
+        $helper->currentIndex = $this->getConfigUrl(false);
         $helper->default_form_language = (int) Configuration::get('PS_LANG_DEFAULT');
         $helper->allow_employee_form_lang = (int) Configuration::get('PS_BO_ALLOW_EMPLOYEE_FORM_LANG');
         $helper->languages = $this->context->controller->getLanguages();
         $helper->submit_action = 'submitJosracoConfig';
         $helper->show_toolbar = false;
 
-        $values = array(self::CFG_ACTIVE => (int) Configuration::get(self::CFG_ACTIVE), self::CFG_MSG => array());
+        $values = array(
+            self::CFG_ACTIVE => (int) Configuration::get(self::CFG_ACTIVE),
+            self::CFG_PCT_BLOCK => (int) Configuration::get(self::CFG_PCT_BLOCK),
+            self::CFG_NOTICE_ON => (int) Configuration::get(self::CFG_NOTICE_ON),
+            self::CFG_EXCL_MANUF . '[]' => $this->getExcludedManufacturers(),
+            self::CFG_MSG => array(),
+            self::CFG_NOTICE_PRODUCT => array(),
+            self::CFG_NOTICE_CART => array(),
+        );
         foreach (Language::getLanguages(false) as $lang) {
-            $values[self::CFG_MSG][(int) $lang['id_lang']] = Configuration::get(self::CFG_MSG, (int) $lang['id_lang']);
+            $idLang = (int) $lang['id_lang'];
+            $values[self::CFG_MSG][$idLang] = Configuration::get(self::CFG_MSG, $idLang);
+            $values[self::CFG_NOTICE_PRODUCT][$idLang] = Configuration::get(self::CFG_NOTICE_PRODUCT, $idLang);
+            $values[self::CFG_NOTICE_CART][$idLang] = Configuration::get(self::CFG_NOTICE_CART, $idLang);
         }
         $helper->fields_value = $values;
 
         return $helper->generateForm(array($fieldsForm));
+    }
+
+    protected function getManufacturerOptions()
+    {
+        $rows = Db::getInstance()->executeS(
+            'SELECT `id_manufacturer`, `name` FROM `' . _DB_PREFIX_ . 'manufacturer` ORDER BY `name` ASC'
+        );
+
+        return is_array($rows) ? $rows : array();
+    }
+
+    protected function idsToString(array $ids)
+    {
+        return implode(',', array_values(array_unique(array_filter(array_map('intval', $ids)))));
+    }
+
+    protected function stringToIds($raw)
+    {
+        return array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $raw)))));
+    }
+
+    protected function getExcludedCategories()
+    {
+        return $this->stringToIds(Configuration::get(self::CFG_EXCL_CATS));
+    }
+
+    protected function getExcludedManufacturers()
+    {
+        return $this->stringToIds(Configuration::get(self::CFG_EXCL_MANUF));
+    }
+
+    /**
+     * ¿El producto está en una categoría o es de un fabricante que no admiten cupones?
+     */
+    protected function isExcludedProduct($idProduct)
+    {
+        $idProduct = (int) $idProduct;
+        if (isset(self::$excludedCache[$idProduct])) {
+            return self::$excludedCache[$idProduct];
+        }
+
+        $excluded = false;
+        $db = Db::getInstance(_PS_USE_SQL_SLAVE_);
+        $cats = $this->getExcludedCategories();
+        if ($cats) {
+            $excluded = (bool) $db->getValue(
+                'SELECT 1 FROM `' . _DB_PREFIX_ . 'category_product`
+                WHERE `id_product` = ' . $idProduct . ' AND `id_category` IN (' . implode(',', $cats) . ')'
+            );
+        }
+        $manuf = $this->getExcludedManufacturers();
+        if (!$excluded && $manuf) {
+            $excluded = (bool) $db->getValue(
+                'SELECT 1 FROM `' . _DB_PREFIX_ . 'product`
+                WHERE `id_product` = ' . $idProduct . ' AND `id_manufacturer` IN (' . implode(',', $manuf) . ')'
+            );
+        }
+
+        self::$excludedCache[$idProduct] = $excluded;
+
+        return $excluded;
     }
 
     protected function getFilterPrefix()
@@ -299,11 +600,15 @@ class Josracuponesofertas extends Module
         $now = date('Y-m-d H:i:s');
         $idLang = (int) $this->context->language->id;
 
-        $where = 'cr.`active` = 1
+        $showAll = isset($this->context->cookie->{self::COOKIE_SHOW}) && $this->context->cookie->{self::COOKIE_SHOW} === 'all';
+
+        $where = '(cr.`reduction_percent` > 0 OR cr.`reduction_amount` > 0)';
+        if (!$showAll) {
+            $where .= ' AND cr.`active` = 1
             AND cr.`date_from` <= \'' . pSQL($now) . '\'
             AND cr.`date_to` >= \'' . pSQL($now) . '\'
-            AND cr.`quantity` > 0
-            AND (cr.`reduction_percent` > 0 OR cr.`reduction_amount` > 0)';
+            AND cr.`quantity` > 0';
+        }
 
         $filterName = $this->getListFilter('name');
         if ($filterName !== '') {
@@ -335,7 +640,8 @@ class Josracuponesofertas extends Module
 
         $rows = $db->executeS(
             'SELECT cr.`id_cart_rule`, crl.`name`, cr.`code`, cr.`reduction_percent`, cr.`reduction_amount`,
-                cr.`reduction_currency`, cr.`reduction_tax`, cr.`free_shipping`, cr.`gift_product`, cr.`date_to`'
+                cr.`reduction_currency`, cr.`reduction_tax`, cr.`free_shipping`, cr.`gift_product`, cr.`date_to`,
+                cr.`date_from`, cr.`active`, cr.`quantity`'
             . $from
             . ' ORDER BY cr.`id_cart_rule` DESC LIMIT ' . (int) (($page - 1) * $pagination) . ', ' . (int) $pagination
         );
@@ -375,6 +681,18 @@ class Josracuponesofertas extends Module
             if ($row['name'] === null || $row['name'] === '') {
                 $row['name'] = '—';
             }
+
+            if (!(int) $row['active']) {
+                $row['status'] = $this->l('Desactivado');
+            } elseif ($row['date_from'] > $now) {
+                $row['status'] = $this->l('Aún no empieza');
+            } elseif ($row['date_to'] < $now) {
+                $row['status'] = $this->l('Caducado');
+            } elseif ((int) $row['quantity'] <= 0) {
+                $row['status'] = $this->l('Agotado');
+            } else {
+                $row['status'] = $this->l('En vigor');
+            }
         }
         unset($row);
 
@@ -409,6 +727,12 @@ class Josracuponesofertas extends Module
                 'search' => false,
                 'orderby' => false,
             ),
+            'status' => array(
+                'title' => $this->l('Estado'),
+                'type' => 'text',
+                'search' => false,
+                'orderby' => false,
+            ),
             'behaviour' => array(
                 'title' => $this->l('Con productos en oferta'),
                 'type' => 'text',
@@ -436,14 +760,22 @@ class Josracuponesofertas extends Module
         $helper->show_toolbar = false;
         $helper->no_link = true;
         $helper->module = $this;
-        $helper->title = $this->l('Cupones con descuento activos y en vigor');
+        $helper->title = $showAll ? $this->l('Todos los cupones con descuento') : $this->l('Cupones con descuento activos y en vigor');
         $helper->token = Tools::getAdminTokenLite('AdminModules');
-        $helper->currentIndex = AdminController::$currentIndex . '&configure=' . $this->name;
+        $helper->currentIndex = $this->getConfigUrl(false);
         $helper->listTotal = $total;
         $helper->_default_pagination = 50;
         $helper->_pagination = array(20, 50, 100, 300, 1000);
 
-        return $helper->generateList($rows, $fieldsList);
+        $url = $this->getConfigUrl();
+        $switcher = '<div class="btn-group" style="margin-bottom:10px">'
+            . '<a class="btn btn-default' . (!$showAll ? ' active' : '') . '" href="' . Tools::safeOutput($url . '&josraco_show=valid#' . self::LIST_ID) . '">'
+            . $this->l('Solo en vigor') . '</a>'
+            . '<a class="btn btn-default' . ($showAll ? ' active' : '') . '" href="' . Tools::safeOutput($url . '&josraco_show=all#' . self::LIST_ID) . '">'
+            . $this->l('Todos (también caducados, agotados, desactivados o programados)') . '</a>'
+            . '</div>';
+
+        return '<div id="' . self::LIST_ID . '">' . $switcher . $helper->generateList($rows, $fieldsList) . '</div>';
     }
 
     protected function formatAmount($amount, $idCurrency)
@@ -527,7 +859,7 @@ class Josracuponesofertas extends Module
      */
     protected function syncAllFlags()
     {
-        if (!$this->isFlagSupported()) {
+        if (!$this->isFlagSupported() || Configuration::get(self::CFG_PCT_BLOCK)) {
             return;
         }
 
@@ -674,7 +1006,7 @@ class Josracuponesofertas extends Module
         if (!$ignoreAllowed && in_array((int) $row['id_cart_rule'], $this->getAllowedIds())) {
             return self::MODE_IGNORE;
         }
-        if ($percent && !$amount && $this->isFlagSupported()) {
+        if ($percent && !$amount && $this->isFlagSupported() && !Configuration::get(self::CFG_PCT_BLOCK)) {
             return self::MODE_EXCLUDE;
         }
 
@@ -683,7 +1015,9 @@ class Josracuponesofertas extends Module
 
     /**
      * any   = hay algún producto rebajado.
-     * fixed = hay algún producto rebajado que el flag nativo no detecta (precio fijo inferior sin reducción).
+     * fixed = hay algún producto rebajado que el flag nativo no detecta (precio especial fijo
+     *         inferior al normal, sin porcentaje ni importe de rebaja: PrestaShop no lo marca
+     *         como "reduction_applies" y lo calcula igual con y sin reducción).
      */
     protected function analyzeCart(Cart $cart)
     {
@@ -692,29 +1026,129 @@ class Josracuponesofertas extends Module
             return self::$analysisCache[$idCart];
         }
 
-        $result = array('any' => false, 'fixed' => false);
+        $result = array('any' => false, 'fixed' => false, 'names' => array());
         $products = $cart->getProducts(true);
 
         if (is_array($products)) {
             foreach ($products as $product) {
-                if (!empty($product['reduction_applies'])) {
-                    $result['any'] = true;
+                $state = $this->getCartProductSaleState($product, $cart);
+                if ($state === 'none') {
                     continue;
                 }
-
-                $without = isset($product['price_without_reduction']) ? (float) $product['price_without_reduction'] : 0.0;
-                $with = isset($product['price_with_reduction']) ? (float) $product['price_with_reduction'] : $without;
-
-                if ($without > 0 && ($without - $with) > 0.005) {
-                    $result['any'] = true;
+                $result['any'] = true;
+                if ($state === 'fixed') {
                     $result['fixed'] = true;
                 }
+                $result['names'][] = isset($product['name']) ? (string) $product['name'] : '';
             }
         }
+        $result['names'] = array_values(array_unique(array_filter($result['names'])));
 
         self::$analysisCache[$idCart] = $result;
 
         return $result;
+    }
+
+    /**
+     * none      = no está en oferta.
+     * reduction = rebaja de catálogo o precio específico con rebaja (la detecta la opción nativa).
+     * fixed     = precio especial fijo, o categoría/fabricante excluidos (la opción nativa no los ve).
+     */
+    protected function getCartProductSaleState(array $product, Cart $cart)
+    {
+        if (!empty($product['reduction_applies'])) {
+            return 'reduction';
+        }
+
+        $without = isset($product['price_without_reduction']) ? (float) $product['price_without_reduction'] : 0.0;
+        $with = isset($product['price_with_reduction']) ? (float) $product['price_with_reduction'] : $without;
+        $idShop = !empty($product['id_shop']) ? (int) $product['id_shop'] : (int) $cart->id_shop;
+
+        if (($without > 0 && ($without - $with) > 0.005)
+            || $this->hasFixedOfferPrice((int) $product['id_product'], isset($product['specific_prices']) ? $product['specific_prices'] : null, $idShop)
+            || $this->isExcludedProduct((int) $product['id_product'])) {
+            return 'fixed';
+        }
+
+        return 'none';
+    }
+
+    /**
+     * ¿Está en oferta este producto (o combinación) para el cliente actual? Para la ficha.
+     */
+    protected function isProductOnSale($idProduct, $idProductAttribute)
+    {
+        if ($this->isExcludedProduct($idProduct)) {
+            return true;
+        }
+
+        $sp = null;
+        Product::getPriceStatic(
+            (int) $idProduct,
+            true,
+            $idProductAttribute ? (int) $idProductAttribute : null,
+            6,
+            null,
+            false,
+            true,
+            1,
+            false,
+            null,
+            null,
+            null,
+            $sp
+        );
+        if (!is_array($sp) || !$sp) {
+            return false;
+        }
+        if (isset($sp['reduction']) && (float) $sp['reduction'] > 0) {
+            return true;
+        }
+
+        return $this->hasFixedOfferPrice((int) $idProduct, $sp, (int) $this->context->shop->id);
+    }
+
+    /**
+     * ¿El producto tiene un precio específico con precio fijo inferior a su precio normal?
+     * El precio fijo sustituye al precio base del producto (y, si el precio específico es de
+     * una combinación, al precio base más el impacto de esa combinación).
+     */
+    protected function hasFixedOfferPrice($idProduct, $sp, $idShop)
+    {
+        if (!is_array($sp) || !isset($sp['price']) || (float) $sp['price'] < 0) {
+            return false;
+        }
+
+        $idProduct = (int) $idProduct;
+        $idAttribute = !empty($sp['id_product_attribute']) ? (int) $sp['id_product_attribute'] : 0;
+        $idShop = (int) $idShop;
+        $key = $idProduct . '-' . $idAttribute . '-' . $idShop;
+
+        if (!isset(self::$basePriceCache[$key])) {
+            $db = Db::getInstance(_PS_USE_SQL_SLAVE_);
+            $base = (float) $db->getValue(
+                'SELECT `price` FROM `' . _DB_PREFIX_ . 'product_shop`
+                WHERE `id_product` = ' . $idProduct . ' AND `id_shop` = ' . $idShop
+            );
+            if ($idAttribute) {
+                $base += (float) $db->getValue(
+                    'SELECT `price` FROM `' . _DB_PREFIX_ . 'product_attribute_shop`
+                    WHERE `id_product_attribute` = ' . $idAttribute . ' AND `id_shop` = ' . $idShop
+                );
+            }
+            self::$basePriceCache[$key] = $base;
+        }
+
+        $base = self::$basePriceCache[$key];
+        // Precio específico en una moneda concreta: se compara en esa moneda
+        if (!empty($sp['id_currency']) && (int) $sp['id_currency'] !== (int) Configuration::get('PS_CURRENCY_DEFAULT')) {
+            $currency = new Currency((int) $sp['id_currency']);
+            if (Validate::isLoadedObject($currency)) {
+                $base = Tools::convertPrice($base, $currency);
+            }
+        }
+
+        return $base > 0 && ($base - (float) $sp['price']) > 0.000001;
     }
 
     protected function mustRemove($mode, array $analysis)
@@ -775,7 +1209,7 @@ class Josracuponesofertas extends Module
 
         if ($removed) {
             $this->cleanRuleCaches();
-            $this->queueMessages($removed);
+            $this->queueMessages($removed, (int) $cart->id);
         }
 
         return $removed;
@@ -837,10 +1271,64 @@ class Josracuponesofertas extends Module
         return str_replace('%s', $this->getRuleName($idCartRule), $message);
     }
 
-    protected function queueMessages(array $idCartRules)
+    /**
+     * Cupones automáticos (sin código): PrestaShop 1.7/8 los vuelve a meter en el carrito en cada
+     * página y el módulo los vuelve a retirar. El aviso sale una sola vez por carrito y cupón.
+     */
+    protected function filterSeenAutomatic(array $idCartRules, $idCart)
+    {
+        $cookie = $this->context->cookie;
+        if (!$idCart || !$idCartRules) {
+            return $idCartRules;
+        }
+
+        $codes = Db::getInstance()->executeS(
+            'SELECT `id_cart_rule`, `code` FROM `' . _DB_PREFIX_ . 'cart_rule`
+            WHERE `id_cart_rule` IN (' . implode(',', array_map('intval', $idCartRules)) . ')'
+        );
+        $automatic = array();
+        foreach (is_array($codes) ? $codes : array() as $row) {
+            if (trim((string) $row['code']) === '') {
+                $automatic[] = (int) $row['id_cart_rule'];
+            }
+        }
+        if (!$automatic) {
+            return $idCartRules;
+        }
+
+        $seen = array();
+        if (isset($cookie->{self::COOKIE_SEEN}) && $cookie->{self::COOKIE_SEEN}) {
+            $decoded = json_decode($cookie->{self::COOKIE_SEEN}, true);
+            if (is_array($decoded) && isset($decoded['cart'], $decoded['rules']) && (int) $decoded['cart'] === (int) $idCart && is_array($decoded['rules'])) {
+                $seen = array_map('intval', $decoded['rules']);
+            }
+        }
+
+        $result = array();
+        foreach ($idCartRules as $id) {
+            $id = (int) $id;
+            if (in_array($id, $automatic)) {
+                if (in_array($id, $seen)) {
+                    continue;
+                }
+                $seen[] = $id;
+            }
+            $result[] = $id;
+        }
+        $cookie->{self::COOKIE_SEEN} = json_encode(array('cart' => (int) $idCart, 'rules' => array_values(array_unique($seen))));
+
+        return $result;
+    }
+
+    protected function queueMessages(array $idCartRules, $idCart = 0)
     {
         $cookie = $this->context->cookie;
         if (!$cookie) {
+            return;
+        }
+
+        $idCartRules = $this->filterSeenAutomatic($idCartRules, (int) $idCart);
+        if (!$idCartRules) {
             return;
         }
 
@@ -964,7 +1452,7 @@ class Josracuponesofertas extends Module
             $params['isValidatedByModulesError'] = $message;
 
             if (!empty($params['alreadyInCart'])) {
-                $this->queueMessages(array((int) $rule->id));
+                $this->queueMessages(array((int) $rule->id), (int) $cart->id);
             }
         }
     }
@@ -992,6 +1480,81 @@ class Josracuponesofertas extends Module
         if (in_array($id, $allowed)) {
             $this->saveAllowedIds(array_diff($allowed, array($id)));
         }
+    }
+
+    protected function isNoticeActive()
+    {
+        return Configuration::get(self::CFG_NOTICE_ON) && Configuration::get(self::CFG_ACTIVE) && CartRule::isFeatureActive();
+    }
+
+    protected function renderNotice($text)
+    {
+        return '<div class="alert alert-info josraco-notice" role="note">' . Tools::safeOutput($text) . '</div>';
+    }
+
+    /**
+     * PS 1.7/8/9: aviso en la ficha de los productos en oferta (se repinta al cambiar de combinación).
+     */
+    public function hookDisplayProductAdditionalInfo($params)
+    {
+        if (!$this->isNoticeActive() || empty($params['product'])) {
+            return '';
+        }
+        $product = $params['product'];
+        $idProduct = is_object($product) && !($product instanceof ArrayAccess) ? (int) $product->id : (int) $product['id_product'];
+        $idAttribute = is_object($product) && !($product instanceof ArrayAccess) ? 0 : (isset($product['id_product_attribute']) ? (int) $product['id_product_attribute'] : 0);
+
+        return $this->productNotice($idProduct, $idAttribute);
+    }
+
+    /**
+     * PS 1.6: aviso en la ficha.
+     */
+    public function hookDisplayRightColumnProduct($params)
+    {
+        if (!$this->isNoticeActive()) {
+            return '';
+        }
+        $idProduct = (int) Tools::getValue('id_product');
+
+        return $idProduct ? $this->productNotice($idProduct, (int) Product::getDefaultAttribute($idProduct)) : '';
+    }
+
+    protected function productNotice($idProduct, $idAttribute)
+    {
+        if (!$idProduct || !$this->isProductOnSale($idProduct, $idAttribute)) {
+            return '';
+        }
+        $text = (string) Configuration::get(self::CFG_NOTICE_PRODUCT, (int) $this->context->language->id);
+        if ($text === '') {
+            $text = $this->getDefaultNotice('product', $this->context->language->iso_code);
+        }
+
+        return $this->renderNotice($text);
+    }
+
+    /**
+     * Carrito: lista de productos a los que no se aplican los cupones.
+     */
+    public function hookDisplayShoppingCartFooter($params)
+    {
+        if (!$this->isNoticeActive()) {
+            return '';
+        }
+        $cart = $this->context->cart;
+        if (!Validate::isLoadedObject($cart)) {
+            return '';
+        }
+        $analysis = $this->analyzeCart($cart);
+        if (!$analysis['any'] || !$analysis['names']) {
+            return '';
+        }
+        $text = (string) Configuration::get(self::CFG_NOTICE_CART, (int) $this->context->language->id);
+        if ($text === '') {
+            $text = $this->getDefaultNotice('cart', $this->context->language->iso_code);
+        }
+
+        return $this->renderNotice(str_replace('%s', implode(', ', $analysis['names']), $text));
     }
 
     protected function onCartRuleSaved($params)
