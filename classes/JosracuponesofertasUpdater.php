@@ -45,7 +45,7 @@ class JosracuponesofertasUpdater
     const SERVER_URL = 'https://actualizaciones.donxarope.com/';
 
     /** Clave de este módulo en el servidor de actualizaciones: solo vale para él (ficha del módulo en el panel) */
-    const API_KEY = '__CLAVE__';
+    const API_KEY = 'bc5312190bce239a151c1b54a177e1e59d57f146';
 
     /** Segundos entre avisos automáticos (6 horas) */
     const CHECK_EVERY = 21600;

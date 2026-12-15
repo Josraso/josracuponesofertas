@@ -4,7 +4,7 @@ if (!defined('_PS_VERSION_')) {
 }
 
 /**
- * 1.1.0: hooks del actualizador y autorreparación de la tabla y los ajustes.
+ * 1.1.0: hooks del actualizador y de los avisos, tabla y textos por defecto.
  */
 function upgrade_module_1_1_0($module)
 {
